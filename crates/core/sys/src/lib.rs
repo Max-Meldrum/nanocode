@@ -39,6 +39,7 @@ pub mod security;
 pub mod sha1;
 pub mod sha256;
 pub mod sha512;
+pub mod sim;
 mod stack;
 mod swap;
 pub mod teddy;

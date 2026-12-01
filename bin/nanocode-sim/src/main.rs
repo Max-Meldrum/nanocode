@@ -2358,6 +2358,9 @@ fn main() -> ExitCode {
     if args.first().map(String::as_str) == Some("--scenarios") {
         return scenarios(&args[1..]);
     }
+    if args.first().map(String::as_str) == Some(alloc::EXITS_ARG) {
+        return alloc::exits_child(&args[1..]);
+    }
     let Some(args) = parse_args(&args) else {
         return usage();
     };

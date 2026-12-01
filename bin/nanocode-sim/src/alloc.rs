@@ -1,6 +1,13 @@
-use std::{alloc::Layout, collections::BTreeMap, ops::Range, process::ExitCode};
+use std::alloc::Layout;
+use std::cell::RefCell;
+use std::collections::BTreeMap;
+use std::ops::Range;
+use std::process::{Command, ExitCode, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc::{Sender, channel};
 
 use nanocode_sys::alloc::{Allocation, Local, is_small};
+use nanocode_sys::sim::{self, ExitKey};
 
 use crate::rng::{FNV_OFFSET, PPM, Rng, fnv};
 
@@ -25,6 +32,17 @@ const ALIGN_SHIFT_MIN: u64 = 4;
 const ALIGN_SHIFT_MAX: u64 = 20;
 const MUTATION_AFTER_OPS: u64 = 64;
 const OVERSTATED_BYTES: usize = 1 << 20;
+pub const EXITS_ARG: &str = "--alloc-exits";
+const EXITS_LINE: &str = "EXITS ";
+const EXIT_WAVES_MIN: u64 = 2;
+const EXIT_WAVES_MAX: u64 = 6;
+const EXIT_THREADS_MAX: u64 = 4;
+const EXIT_OPS_MAX: u64 = 48;
+const EXIT_LATE_MAX: u64 = 6;
+const EXIT_IDLE_PPM: u64 = 150_000;
+const EXIT_REARM_PPM: u64 = 300_000;
+const EXIT_KEY_FIRST_PPM: u64 = PPM / 2;
+const EXIT_MAIN_FREE_PPM: u64 = PPM / 4;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AllocMutation {
@@ -35,10 +53,11 @@ pub enum AllocMutation {
     DropAlign,
     OversizeRequest,
     DropZero,
+    ExitAfterRelease,
 }
 
 impl AllocMutation {
-    const ALL: [Self; 7] = [
+    const ALL: [Self; 8] = [
         Self::None,
         Self::OverstateSize,
         Self::ForgetFree,
@@ -46,6 +65,7 @@ impl AllocMutation {
         Self::DropAlign,
         Self::OversizeRequest,
         Self::DropZero,
+        Self::ExitAfterRelease,
     ];
 
     pub fn parse(name: &str) -> Option<Self> {
@@ -63,6 +83,7 @@ impl AllocMutation {
             Self::DropAlign => "drop_align",
             Self::OversizeRequest => "oversize_request",
             Self::DropZero => "drop_zero",
+            Self::ExitAfterRelease => "exit_after_release",
         }
     }
 
@@ -86,6 +107,8 @@ pub struct AllocStats {
     pub exits: u64,
     pub adopted: u64,
     pub checkpoints: u64,
+    pub thread_exits: u64,
+    pub exit_allocations: u64,
 }
 
 impl AllocStats {
@@ -98,6 +121,8 @@ impl AllocStats {
         self.exits += other.exits;
         self.adopted += other.adopted;
         self.checkpoints += other.checkpoints;
+        self.thread_exits += other.thread_exits;
+        self.exit_allocations += other.exit_allocations;
     }
 }
 
@@ -135,11 +160,7 @@ impl Block {
     }
 
     fn fill(&mut self) {
-        let tag = self.tag;
-        let bytes = self.allocation.bytes_mut();
-        for at in positions(bytes.len(), bytes.len()) {
-            bytes[at] = expected(tag, at);
-        }
+        stamp(self.allocation.bytes_mut(), self.tag);
     }
 
     fn check(&self, upto: usize) -> Result<(), String> {
@@ -147,18 +168,56 @@ impl Block {
     }
 
     fn check_written(&self, written_bytes: usize, upto: usize) -> Result<(), String> {
-        let bytes = self.allocation.bytes();
-        for at in positions(written_bytes, upto.min(bytes.len())) {
-            if bytes[at] != expected(self.tag, at) {
-                return Err(format!(
-                    "contents: byte {at} of a {}-byte block holds {:#04x}, written {:#04x}",
-                    bytes.len(),
-                    bytes[at],
-                    expected(self.tag, at)
-                ));
-            }
+        written(self.allocation.bytes(), self.tag, written_bytes, upto)
+    }
+}
+
+fn stamp(bytes: &mut [u8], tag: u64) {
+    for at in positions(bytes.len(), bytes.len()) {
+        bytes[at] = expected(tag, at);
+    }
+}
+
+fn written(bytes: &[u8], tag: u64, written_bytes: usize, upto: usize) -> Result<(), String> {
+    for at in positions(written_bytes, upto.min(bytes.len())) {
+        if bytes[at] != expected(tag, at) {
+            return Err(format!(
+                "contents: byte {at} of a {}-byte block holds {:#04x}, written {:#04x}",
+                bytes.len(),
+                bytes[at],
+                expected(tag, at)
+            ));
         }
-        Ok(())
+    }
+    Ok(())
+}
+
+fn drawn_layout(rng: &mut Rng) -> Layout {
+    let roll = rng.below(PPM);
+    let size = if roll < SMALL_SIZE_PPM {
+        rng.range(1, SMALL_SIZE_BYTES_MAX)
+    } else if roll < MEDIUM_SIZE_PPM {
+        rng.range(1, MEDIUM_SIZE_BYTES_MAX)
+    } else {
+        rng.range(1, LARGE_SIZE_BYTES_MAX)
+    };
+    let align = if rng.chance(PLAIN_ALIGN_PPM) {
+        PLAIN_ALIGN_BYTES
+    } else {
+        1 << rng.range(ALIGN_SHIFT_MIN, ALIGN_SHIFT_MAX)
+    };
+    Layout::from_size_align(
+        usize::try_from(size).expect("a simulated size fits in usize"),
+        align,
+    )
+    .expect("a simulated layout is valid")
+}
+
+fn resized(rng: &mut Rng, size: usize) -> usize {
+    if rng.chance(GROW_PPM) {
+        size + 1 + rng.pick(size * 2 + PLAIN_ALIGN_BYTES)
+    } else {
+        1 + rng.pick(size)
     }
 }
 
@@ -217,25 +276,12 @@ impl World {
     }
 
     fn layout(&mut self) -> Layout {
-        let roll = self.rng.below(PPM);
-        let size = if roll < SMALL_SIZE_PPM {
-            self.rng.range(1, SMALL_SIZE_BYTES_MAX)
-        } else if roll < MEDIUM_SIZE_PPM {
-            self.rng.range(1, MEDIUM_SIZE_BYTES_MAX)
-        } else {
-            self.rng.range(1, LARGE_SIZE_BYTES_MAX)
-        };
-        let align = if self.rng.chance(PLAIN_ALIGN_PPM) {
-            PLAIN_ALIGN_BYTES
-        } else {
-            1 << self.rng.range(ALIGN_SHIFT_MIN, ALIGN_SHIFT_MAX)
-        };
-        self.note("layout", size ^ ((align as u64) << 32));
-        Layout::from_size_align(
-            usize::try_from(size).expect("a simulated size fits in usize"),
-            align,
-        )
-        .expect("a simulated layout is valid")
+        let layout = drawn_layout(&mut self.rng);
+        self.note(
+            "layout",
+            layout.size() as u64 ^ ((layout.align() as u64) << 32),
+        );
+        layout
     }
 
     fn placed(&self, address: usize, bytes: usize, align: usize) -> Result<(), String> {
@@ -356,11 +402,7 @@ impl World {
         self.live[index].check(usize::MAX)?;
         let old = self.remove(index);
         let size = old.allocation.layout().size();
-        let size_new = if self.rng.chance(GROW_PPM) {
-            size + 1 + self.rng.pick(size * 2 + PLAIN_ALIGN_BYTES)
-        } else {
-            1 + self.rng.pick(size)
-        };
+        let size_new = resized(&mut self.rng, size);
         self.note("reallocate", size_new as u64);
         self.stats.reallocations += 1;
         let tag = old.tag;
@@ -461,6 +503,301 @@ impl World {
     }
 }
 
+struct Tagged {
+    block: sim::Block,
+    tag: u64,
+}
+
+impl Tagged {
+    fn allocate(rng: &mut Rng) -> Result<Self, String> {
+        let layout = drawn_layout(rng);
+        let tag = rng.draw();
+        let Some(mut block) = sim::Block::allocate(layout) else {
+            return Err(format!(
+                "the heap refused {} bytes aligned to {}",
+                layout.size(),
+                layout.align()
+            ));
+        };
+        let offset = block.address() % layout.align();
+        if offset != 0 {
+            return Err(format!(
+                "alignment: a block aligned to {} starts {offset} bytes past it",
+                layout.align()
+            ));
+        }
+        stamp(block.bytes_mut(), tag);
+        Ok(Self { block, tag })
+    }
+
+    fn free(self) -> Result<(), String> {
+        let size = self.block.layout().size();
+        written(self.block.bytes(), self.tag, size, usize::MAX)
+    }
+
+    fn reallocate(self, rng: &mut Rng) -> Result<Self, String> {
+        let size = self.block.layout().size();
+        written(self.block.bytes(), self.tag, size, usize::MAX)?;
+        let size_new = resized(rng, size);
+        let tag = self.tag;
+        let mut block = self
+            .block
+            .reallocate(size_new)
+            .map_err(|_| format!("the heap refused to resize {size} bytes to {size_new}"))?;
+        written(block.bytes(), tag, size, size.min(size_new))?;
+        stamp(block.bytes_mut(), tag);
+        Ok(Self { block, tag })
+    }
+}
+
+static EXIT_ALLOCATIONS: AtomicU64 = AtomicU64::new(0);
+
+type Handed = Sender<Result<Tagged, String>>;
+
+struct Departure {
+    rng: Rng,
+    held: Vec<Tagged>,
+    rearms: u64,
+    sent: Handed,
+}
+
+impl Departure {
+    fn run(&mut self) {
+        if let Err(message) = self.work() {
+            let _ = self.sent.send(Err(message));
+        }
+    }
+
+    fn work(&mut self) -> Result<(), String> {
+        for tagged in std::mem::take(&mut self.held) {
+            match self.rng.below(3) {
+                0 => tagged.free()?,
+                1 => {
+                    let moved = tagged.reallocate(&mut self.rng)?;
+                    self.send(moved)?;
+                }
+                _ => self.send(tagged)?,
+            }
+        }
+        for _ in 0..self.rng.below(EXIT_LATE_MAX + 1) {
+            EXIT_ALLOCATIONS.fetch_add(1, Ordering::Relaxed);
+            let tagged = Tagged::allocate(&mut self.rng)?;
+            if self.rng.chance(PPM / 2) {
+                tagged.free()?;
+            } else {
+                self.send(tagged)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn send(&self, tagged: Tagged) -> Result<(), String> {
+        self.sent
+            .send(Ok(tagged))
+            .map_err(|_| "the main thread stopped taking exited threads' blocks".to_owned())
+    }
+}
+
+struct AtExit(Departure);
+
+impl Drop for AtExit {
+    fn drop(&mut self) {
+        self.0.run();
+    }
+}
+
+thread_local! {
+    static AT_EXIT: RefCell<Option<AtExit>> = const { RefCell::new(None) };
+}
+
+fn arm(key: ExitKey, departure: Departure) -> Result<(), String> {
+    key.arm(move || leave(key, departure))
+        .map_err(|code| format!("the exit key refused its destructor ({code})"))
+}
+
+fn leave(key: ExitKey, mut departure: Departure) {
+    departure.run();
+    if departure.rearms == 0 {
+        return;
+    }
+    departure.rearms -= 1;
+    let sent = departure.sent.clone();
+    if let Err(message) = arm(key, departure) {
+        let _ = sent.send(Err(message));
+    }
+}
+
+fn worker(
+    seed: u64,
+    inherited: Vec<Tagged>,
+    key: ExitKey,
+    sent: Handed,
+) -> Result<Vec<Tagged>, String> {
+    let mut rng = Rng::derive(seed, "alloc-exits-thread");
+    let mut live = Vec::new();
+    let mut held = Vec::new();
+    if rng.chance(EXIT_IDLE_PPM) {
+        held = inherited;
+    } else {
+        for tagged in inherited {
+            tagged.free()?;
+        }
+        for _ in 0..rng.below(EXIT_OPS_MAX + 1) {
+            let roll = rng.below(PPM);
+            if roll < ALLOCATE_PPM || live.is_empty() {
+                live.push(Tagged::allocate(&mut rng)?);
+            } else if roll < ALLOCATE_PPM + FREE_PPM {
+                let index = rng.pick(live.len());
+                live.swap_remove(index).free()?;
+            } else {
+                let index = rng.pick(live.len());
+                let moved = live.swap_remove(index).reallocate(&mut rng)?;
+                live.push(moved);
+            }
+        }
+    }
+    let mut handed = Vec::new();
+    let mut keyed = Vec::new();
+    for tagged in live {
+        match rng.below(3) {
+            0 => handed.push(tagged),
+            1 => held.push(tagged),
+            _ => keyed.push(tagged),
+        }
+    }
+    AT_EXIT.set(Some(AtExit(Departure {
+        rng: Rng::derive(rng.draw(), "alloc-exits-tls"),
+        held,
+        rearms: 0,
+        sent: sent.clone(),
+    })));
+    arm(
+        key,
+        Departure {
+            rng: Rng::derive(rng.draw(), "alloc-exits-key"),
+            held: keyed,
+            rearms: u64::from(rng.chance(EXIT_REARM_PPM)),
+            sent,
+        },
+    )?;
+    Ok(handed)
+}
+
+fn exits(seed: u64) -> Result<String, String> {
+    let mut rng = Rng::derive(seed, "alloc-exits");
+    let key_first = rng.chance(EXIT_KEY_FIRST_PPM);
+    if !key_first {
+        Tagged::allocate(&mut rng)?.free()?;
+    }
+    let key = ExitKey::create().map_err(|code| format!("pthread_key_create failed with {code}"))?;
+    let (sent, received) = channel();
+    let mut pending: Vec<Tagged> = Vec::new();
+    let mut digest = FNV_OFFSET;
+    let mut threads = 0_u64;
+    for _ in 0..rng.range(EXIT_WAVES_MIN, EXIT_WAVES_MAX) {
+        let count = rng.range(1, EXIT_THREADS_MAX);
+        let mut shares: Vec<Vec<Tagged>> = (0..count).map(|_| Vec::new()).collect();
+        for tagged in pending.drain(..) {
+            let share = rng.pick(shares.len());
+            shares[share].push(tagged);
+        }
+        let handles: Vec<_> = shares
+            .into_iter()
+            .map(|share| {
+                let (seed, sent) = (rng.draw(), sent.clone());
+                std::thread::spawn(move || worker(seed, share, key, sent))
+            })
+            .collect();
+        for handle in handles {
+            threads += 1;
+            let handed = handle
+                .join()
+                .map_err(|_| "a worker thread panicked".to_owned())??;
+            pending.extend(handed);
+        }
+        for message in received.try_iter() {
+            pending.push(message?);
+        }
+        pending.sort_by_key(|tagged| tagged.tag);
+        let mut kept = Vec::new();
+        for tagged in pending.drain(..) {
+            digest = fnv(digest, &tagged.tag.to_le_bytes());
+            digest = fnv(digest, &(tagged.block.layout().size() as u64).to_le_bytes());
+            if rng.chance(EXIT_MAIN_FREE_PPM) {
+                tagged.free()?;
+            } else {
+                kept.push(tagged);
+            }
+        }
+        pending = kept;
+    }
+    let left = pending.len();
+    for tagged in pending {
+        tagged.free()?;
+    }
+    Ok(format!(
+        "threads={threads} exit_allocations={} key_first={key_first} left={left} digest={digest:016x}",
+        EXIT_ALLOCATIONS.load(Ordering::Relaxed)
+    ))
+}
+
+pub fn exits_child(args: &[String]) -> ExitCode {
+    let parsed = match args {
+        [seed, mutation] => seed.parse::<u64>().ok().zip(AllocMutation::parse(mutation)),
+        _ => None,
+    };
+    let Some((seed, mutation)) = parsed else {
+        eprintln!("usage: nanocode-sim {EXITS_ARG} SEED MUTATION");
+        return ExitCode::from(2);
+    };
+    if mutation == AllocMutation::ExitAfterRelease {
+        sim::mutate(sim::Mutation::ExitAfterRelease);
+    }
+    match exits(seed) {
+        Ok(summary) => {
+            println!("{EXITS_LINE}{summary}");
+            ExitCode::SUCCESS
+        }
+        Err(message) => {
+            println!("wrong: {message}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn summary_count(summary: &str, name: &str) -> u64 {
+    summary
+        .split_whitespace()
+        .find_map(|pair| pair.strip_prefix(name)?.strip_prefix('=')?.parse().ok())
+        .unwrap_or_default()
+}
+
+fn thread_exits(seed: u64, mutation: AllocMutation) -> Result<String, String> {
+    let program = std::env::current_exe()
+        .map_err(|error| format!("thread exits: this simulator's path: {error}"))?;
+    let output = Command::new(program)
+        .args([EXITS_ARG, &seed.to_string(), mutation.name()])
+        .env("MallocScribble", "1")
+        .stdin(Stdio::null())
+        .output()
+        .map_err(|error| format!("thread exits: starting the child: {error}"))?;
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let last = stdout
+            .lines()
+            .chain(stderr.lines())
+            .rfind(|line| !line.trim().is_empty())
+            .unwrap_or_default();
+        return Err(format!("thread exits: the child {}: {last}", output.status));
+    }
+    stdout
+        .lines()
+        .find_map(|line| line.strip_prefix(EXITS_LINE))
+        .map(str::to_owned)
+        .ok_or_else(|| "thread exits: the child printed no summary".to_owned())
+}
+
 pub fn run_seed(seed: u64, ops: u64, mutation: AllocMutation) -> Outcome {
     let mut world = World::new(seed, mutation);
     let mut wrong = None;
@@ -474,11 +811,22 @@ pub fn run_seed(seed: u64, ops: u64, mutation: AllocMutation) -> Outcome {
     if wrong.is_none() {
         wrong = world.finish().err();
     }
+    if wrong.is_none() {
+        match thread_exits(seed, mutation) {
+            Ok(summary) => {
+                world.digest = fnv(world.digest, summary.as_bytes());
+                world.stats.thread_exits += summary_count(&summary, "threads");
+                world.stats.exit_allocations += summary_count(&summary, "exit_allocations");
+            }
+            Err(message) => wrong = Some(message),
+        }
+    }
     let shape = format!(
-        "ops={} live={} exits={}",
+        "ops={} live={} exits={} thread_exits={}",
         world.ops_done,
         world.live.len(),
-        world.stats.exits
+        world.stats.exits,
+        world.stats.thread_exits
     );
     world.release();
     Outcome {

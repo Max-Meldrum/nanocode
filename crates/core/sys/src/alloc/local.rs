@@ -122,12 +122,25 @@ pub struct Census {
 
 #[cfg(not(target_vendor = "apple"))]
 unsafe extern "C" fn thread_exited(state: *mut c_void) {
+    unsafe { released_in_sim(state) };
     let state = state.cast_const().cast::<State>();
     unsafe { (*state).abandon() };
 }
 
+#[cfg(any(not(target_vendor = "apple"), target_os = "macos"))]
+unsafe fn released_in_sim(state: *mut c_void) {
+    if crate::sim::mutated(crate::sim::Mutation::ExitAfterRelease) {
+        unsafe {
+            state
+                .cast::<u8>()
+                .write_bytes(crate::sim::MALLOC_SCRIBBLE_FREED, size_of::<State>());
+        }
+    }
+}
+
 #[cfg(target_os = "macos")]
 unsafe extern "C" fn thread_exited(state: *mut c_void) {
+    unsafe { released_in_sim(state) };
     let state = state.cast::<State>();
     unsafe {
         (*state).abandon();
