@@ -1,8 +1,15 @@
+#[cfg(target_os = "macos")]
+use core::alloc::GlobalAlloc;
 use core::alloc::Layout;
 use core::cell::Cell;
+#[cfg(any(not(target_vendor = "apple"), target_os = "macos"))]
 use core::ffi::c_void;
+#[cfg(target_os = "macos")]
+use core::ptr::NonNull;
 use core::ptr::null_mut;
 use core::sync::atomic::{AtomicU64, Ordering};
+#[cfg(target_os = "macos")]
+use std::alloc::System;
 
 use super::class::{BLOCK_ALIGN_BYTES, CLASS_BYTES, CLASS_SLICES, CLASSES, class_for, small_bytes};
 use super::os::{self, check};
@@ -23,14 +30,71 @@ const SHRINK_IN_PLACE_DIVISOR: usize = 2;
 
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
 
+#[cfg(not(target_vendor = "apple"))]
 thread_local! {
-    pub static THREAD: State = const { State::new() };
+    static THREAD: State = const { State::new() };
+}
+
+#[cfg(any(not(target_vendor = "apple"), target_os = "macos"))]
+#[inline]
+pub(super) fn with_thread<R>(run: impl FnOnce(&State, Exit) -> R) -> R {
+    #[cfg(not(target_vendor = "apple"))]
+    {
+        THREAD.with(|state| run(state, Exit::Watched))
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        let state = os::exit_value().cast::<State>();
+        if let Some(state) = unsafe { state.as_ref() } {
+            return run(state, Exit::Unwatched);
+        }
+        with_missing_state(run)
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[cold]
+fn with_missing_state<R>(run: impl FnOnce(&State, Exit) -> R) -> R {
+    if let Some(state) = initialize_thread() {
+        return run(unsafe { state.as_ref() }, Exit::Unwatched);
+    }
+    run(&State::new(), Exit::Uncached)
+}
+
+#[cfg(target_os = "macos")]
+fn initialize_thread() -> Option<NonNull<State>> {
+    if os::thread_exiting() {
+        return None;
+    }
+    let layout = Layout::new::<State>();
+    let state = NonNull::new(unsafe { System.alloc(layout) }.cast::<State>())?;
+    unsafe { state.write(State::new()) };
+    if os::watch_exit(state.as_ptr().cast(), thread_exited) {
+        return Some(state);
+    }
+    unsafe { System.dealloc(state.as_ptr().cast(), layout) };
+    None
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Exit {
+    #[cfg(not(target_vendor = "apple"))]
     Watched,
     Unwatched,
+    #[cfg(target_os = "macos")]
+    Uncached,
+}
+
+impl Exit {
+    #[inline]
+    const fn small_bytes(self, layout: Layout) -> Option<usize> {
+        match self {
+            #[cfg(target_os = "macos")]
+            Self::Uncached => None,
+            _ => small_bytes(layout.size(), layout.align()),
+        }
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -56,9 +120,32 @@ pub struct Census {
     pub blocks_used: usize,
 }
 
+#[cfg(not(target_vendor = "apple"))]
 unsafe extern "C" fn thread_exited(state: *mut c_void) {
+    unsafe { released_in_sim(state) };
     let state = state.cast_const().cast::<State>();
     unsafe { (*state).abandon() };
+}
+
+#[cfg(any(not(target_vendor = "apple"), target_os = "macos"))]
+unsafe fn released_in_sim(state: *mut c_void) {
+    if crate::sim::mutated(crate::sim::Mutation::ExitAfterRelease) {
+        unsafe {
+            state
+                .cast::<u8>()
+                .write_bytes(crate::sim::MALLOC_SCRIBBLE_FREED, size_of::<State>());
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+unsafe extern "C" fn thread_exited(state: *mut c_void) {
+    unsafe { released_in_sim(state) };
+    let state = state.cast::<State>();
+    unsafe {
+        (*state).abandon();
+        System.dealloc(state.cast(), Layout::new::<State>());
+    }
 }
 
 impl State {
@@ -77,7 +164,7 @@ impl State {
 
     #[inline]
     pub unsafe fn allocate(&self, layout: Layout, exit: Exit) -> *mut u8 {
-        let Some(bytes) = small_bytes(layout.size(), layout.align()) else {
+        let Some(bytes) = exit.small_bytes(layout) else {
             return unsafe { segment::large_allocate(layout.size(), layout.align()) };
         };
         let class = class_for(bytes);
@@ -93,7 +180,7 @@ impl State {
 
     #[inline]
     pub unsafe fn allocate_zeroed(&self, layout: Layout, exit: Exit) -> *mut u8 {
-        let Some(bytes) = small_bytes(layout.size(), layout.align()) else {
+        let Some(bytes) = exit.small_bytes(layout) else {
             let (pointer, contents) =
                 unsafe { segment::large_allocate_with(layout.size(), layout.align()) };
             if !pointer.is_null() && contents == segment::Contents::Dirty {
@@ -214,8 +301,14 @@ impl State {
 
     fn start(&self, exit: Exit) {
         self.id.set(NEXT_ID.fetch_add(1, Ordering::Relaxed));
-        if exit == Exit::Watched {
-            os::watch_exit(core::ptr::from_ref(self).cast(), thread_exited);
+        match exit {
+            #[cfg(not(target_vendor = "apple"))]
+            Exit::Watched => {
+                os::watch_exit(core::ptr::from_ref(self).cast(), thread_exited);
+            }
+            Exit::Unwatched => {}
+            #[cfg(target_os = "macos")]
+            Exit::Uncached => os::broken("an uncached thread uses ownerless allocations"),
         }
     }
 

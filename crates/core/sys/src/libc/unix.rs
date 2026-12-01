@@ -516,6 +516,7 @@ unsafe extern "C" {
         key: *mut pthread_key_t,
         dtor: Option<unsafe extern "C" fn(*mut c_void)>,
     ) -> c_int;
+    pub fn pthread_getspecific(key: pthread_key_t) -> *mut c_void;
     pub fn pthread_key_delete(key: pthread_key_t) -> c_int;
     pub fn pthread_self() -> pthread_t;
     pub fn pthread_setspecific(key: pthread_key_t, value: *const c_void) -> c_int;

@@ -2350,6 +2350,9 @@ fn main() -> ExitCode {
     if args == ["--formats-corpus"] {
         return formats::write_corpus();
     }
+    if args.first().map(String::as_str) == Some(alloc::EXITS_ARG) {
+        return alloc::exits_child(&args[1..]);
+    }
     let Some(args) = parse_args(&args) else {
         return usage();
     };

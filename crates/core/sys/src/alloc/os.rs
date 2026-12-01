@@ -5,7 +5,14 @@ use core::ptr::null_mut;
 use core::sync::atomic::{AtomicUsize, Ordering};
 
 static PAGE_BYTES: AtomicUsize = AtomicUsize::new(0);
+#[cfg(any(not(target_vendor = "apple"), target_os = "macos"))]
 static EXIT_KEY: AtomicUsize = AtomicUsize::new(0);
+
+#[cfg(target_os = "macos")]
+unsafe extern "C" {
+    fn pthread_getspecific(key: libc::pthread_key_t) -> *mut c_void;
+    fn pthread_self_is_exiting_np() -> libc::c_int;
+}
 
 #[cfg(target_vendor = "apple")]
 const PURGE_ADVICE: libc::c_int = libc::MADV_FREE_REUSABLE;
@@ -106,6 +113,22 @@ pub const unsafe fn grow_in_place(_address: usize, _bytes: usize, _bytes_new: us
     false
 }
 
+#[cfg(target_os = "macos")]
+#[inline]
+pub(super) fn exit_value() -> *mut c_void {
+    let key = EXIT_KEY.load(Ordering::Acquire);
+    if key == 0 {
+        return null_mut();
+    }
+    unsafe { pthread_getspecific((key - 1) as libc::pthread_key_t) }
+}
+
+#[cfg(target_os = "macos")]
+pub(super) fn thread_exiting() -> bool {
+    unsafe { pthread_self_is_exiting_np() != 0 }
+}
+
+#[cfg(any(not(target_vendor = "apple"), target_os = "macos"))]
 pub fn watch_exit(state: *const c_void, on_exit: unsafe extern "C" fn(*mut c_void)) -> bool {
     let key = match EXIT_KEY.load(Ordering::Acquire) {
         0 => {
