@@ -66,43 +66,43 @@ impl Heap {
     /// The process heap's allocated and retained bytes, when Heap is the global allocator.
     /// Zero on targets where Heap forwards to the system allocator.
     pub fn stats() -> Stats {
-        #[cfg(all(unix, not(target_vendor = "apple")))]
+        #[cfg(any(target_os = "macos", all(unix, not(target_vendor = "apple"))))]
         {
             stats::stats()
         }
-        #[cfg(any(not(unix), target_vendor = "apple"))]
+        #[cfg(any(not(unix), all(target_vendor = "apple", not(target_os = "macos"))))]
         {
             Stats::default()
         }
     }
 }
 
-#[cfg(all(unix, not(target_vendor = "apple")))]
+#[cfg(any(target_os = "macos", all(unix, not(target_vendor = "apple"))))]
 unsafe impl GlobalAlloc for Heap {
     #[inline]
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        local::THREAD.with(|state| unsafe { state.allocate(layout, local::Exit::Watched) })
+        local::with_thread(|state, exit| unsafe { state.allocate(layout, exit) })
     }
 
     #[inline]
     unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
-        local::THREAD.with(|state| unsafe { state.allocate_zeroed(layout, local::Exit::Watched) })
+        local::with_thread(|state, exit| unsafe { state.allocate_zeroed(layout, exit) })
     }
 
     #[inline]
     unsafe fn dealloc(&self, pointer: *mut u8, _layout: Layout) {
-        local::THREAD.with(|state| unsafe { state.deallocate(pointer) });
+        local::with_thread(|state, _| unsafe { state.deallocate(pointer) });
     }
 
     #[inline]
     unsafe fn realloc(&self, pointer: *mut u8, layout: Layout, bytes_new: usize) -> *mut u8 {
-        local::THREAD.with(|state| unsafe {
-            state.reallocate(pointer, layout, bytes_new, local::Exit::Watched)
+        local::with_thread(|state, exit| unsafe {
+            state.reallocate(pointer, layout, bytes_new, exit)
         })
     }
 }
 
-#[cfg(any(not(unix), target_vendor = "apple"))]
+#[cfg(any(not(unix), all(target_vendor = "apple", not(target_os = "macos"))))]
 unsafe impl GlobalAlloc for Heap {
     #[inline]
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
