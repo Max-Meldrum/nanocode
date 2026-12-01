@@ -602,7 +602,47 @@ enum SimBuild {
         canaries: Step,
         memory: Option<(Step, String)>,
         sim: Step,
+        unbuilt: BTreeSet<String>,
     },
+}
+
+fn job_scenario(job: &SimJob) -> Option<&str> {
+    job.flags
+        .windows(2)
+        .filter_map(|pair| match pair {
+            [flag, name] if flag == "--scenario" => Some(name.as_str()),
+            _ => None,
+        })
+        .next_back()
+}
+
+fn unbuilt_scenarios(bin: &Path, jobs: &[SimJob]) -> BTreeSet<String> {
+    let names: BTreeSet<&str> = jobs.iter().filter_map(job_scenario).collect();
+    let Ok(output) = Command::new(bin)
+        .arg("--scenarios")
+        .args(&names)
+        .stdin(Stdio::null())
+        .output()
+    else {
+        return BTreeSet::new();
+    };
+    if !output.status.success() {
+        return BTreeSet::new();
+    }
+    let listed = String::from_utf8_lossy(&output.stdout);
+    let built: BTreeSet<&str> = listed.lines().collect();
+    names
+        .into_iter()
+        .filter(|name| !built.contains(name))
+        .map(str::to_owned)
+        .collect()
+}
+
+fn host_jobs(jobs: &[SimJob], unbuilt: &BTreeSet<String>) -> Vec<SimJob> {
+    jobs.iter()
+        .filter(|job| job_scenario(job).is_none_or(|name| !unbuilt.contains(name)))
+        .cloned()
+        .collect()
 }
 
 fn simulate(target: &Path, logs: &Path, options: &Options, jobs: &[SimJob]) -> SimBuild {
@@ -625,6 +665,9 @@ fn simulate(target: &Path, logs: &Path, options: &Options, jobs: &[SimJob]) -> S
     if !copied {
         return SimBuild::Failed { done };
     }
+    let unbuilt = unbuilt_scenarios(&bin, jobs);
+    let host = host_jobs(jobs, &unbuilt);
+    let jobs = host.as_slice();
     let times_path = sim_target.join("sim-times.txt");
     let times = fs::read_to_string(&times_path).unwrap_or_default();
     let units = gate::units(jobs, &times);
@@ -709,6 +752,7 @@ fn simulate(target: &Path, logs: &Path, options: &Options, jobs: &[SimJob]) -> S
             canaries,
             memory,
             sim,
+            unbuilt,
         }
     })
 }
@@ -1057,6 +1101,7 @@ pub fn main(args: &[String]) -> u8 {
                     canaries,
                     memory,
                     sim,
+                    unbuilt,
                 }),
             )),
             Some(jobs),
@@ -1085,20 +1130,40 @@ pub fn main(args: &[String]) -> u8 {
                     &format!("no combos in {MEMORY_GATE}"),
                 ),
             }
+            if !unbuilt.is_empty() {
+                ui.line(
+                    Status::Skip,
+                    "sim-host",
+                    0.0,
+                    &format!(
+                        "{}: not built into this host's nanocode-sim",
+                        unbuilt.iter().cloned().collect::<Vec<_>>().join(" ")
+                    ),
+                );
+            }
+            let jobs = host_jobs(jobs, &unbuilt);
             let passes = jobs.iter().filter(|job| job.kind == Kind::Pass).count();
             if jobs.is_empty() {
                 ui.line(
                     Status::Skip,
                     "sim",
                     0.0,
-                    "no simulator scenario reaches the changed crates",
+                    if unbuilt.is_empty() {
+                        "no simulator scenario reaches the changed crates"
+                    } else {
+                        "no scenario that reaches the changed crates runs on this host"
+                    },
                 );
             } else {
                 ui.step(
                     &sim,
                     &format!(
                         "{} scenarios: {passes} pass jobs x {} seeds, {} canaries",
-                        planned.scenarios.len(),
+                        planned
+                            .scenarios
+                            .iter()
+                            .filter(|name| !unbuilt.contains(*name))
+                            .count(),
                         options.seeds,
                         jobs.len() - passes
                     ),
