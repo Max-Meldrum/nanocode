@@ -10,6 +10,7 @@ static EXIT_KEY: AtomicUsize = AtomicUsize::new(0);
 
 #[cfg(target_os = "macos")]
 unsafe extern "C" {
+    #[cfg(not(target_arch = "aarch64"))]
     fn pthread_getspecific(key: libc::pthread_key_t) -> *mut c_void;
     fn pthread_self_is_exiting_np() -> libc::c_int;
 }
@@ -116,11 +117,32 @@ pub const unsafe fn grow_in_place(_address: usize, _bytes: usize, _bytes_new: us
 #[cfg(target_os = "macos")]
 #[inline]
 pub(super) fn exit_value() -> *mut c_void {
-    let key = EXIT_KEY.load(Ordering::Acquire);
+    let key = EXIT_KEY.load(Ordering::Relaxed);
     if key == 0 {
         return null_mut();
     }
-    unsafe { pthread_getspecific((key - 1) as libc::pthread_key_t) }
+    unsafe { thread_slot(key - 1) }
+}
+
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+#[inline]
+unsafe fn thread_slot(key: usize) -> *mut c_void {
+    let base: usize;
+    unsafe {
+        core::arch::asm!(
+            "mrs {}, tpidrro_el0",
+            out(reg) base,
+            options(nomem, nostack, preserves_flags),
+        );
+    }
+    let slots = (base & !(align_of::<*mut c_void>() - 1)) as *const *mut c_void;
+    unsafe { slots.add(key).read() }
+}
+
+#[cfg(all(target_os = "macos", not(target_arch = "aarch64")))]
+#[inline]
+unsafe fn thread_slot(key: usize) -> *mut c_void {
+    unsafe { pthread_getspecific(key as libc::pthread_key_t) }
 }
 
 #[cfg(target_os = "macos")]
